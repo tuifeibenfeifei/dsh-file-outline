@@ -1,6 +1,6 @@
 {
   "name": "dsh-file-outline",
-  "version": "0.6.0",
+  "version": "0.7.1",
   "private": true,
   "type": "module",
   "displayName": "File outline",
@@ -16,6 +16,7 @@
     "lib/*.js",
     "locale/*.json",
     "docs/DETAIL.md",
+    "docs/LAYERED-MEMORY.md",
     "icon.svg",
     "cordis.patch.yml",
     "README.md"

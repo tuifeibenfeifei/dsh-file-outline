@@ -6,7 +6,7 @@
  * file is made of and where each part lives, instead of making search faster or
  * reading the whole file into context.
  */
-import { renderDigest, renderFileCard, renderKeywordOutline, renderOutline } from './lib/render.js'
+import { renderDigest, renderFileCard, renderIndex, renderKeywordOutline, renderOutline } from './lib/render.js'
 import { assertReadableFile, resolveInside } from './lib/path.js'
 import {
   OutlineError,
@@ -15,7 +15,10 @@ import {
   compileMatcher,
   detectEncoding,
   digestRange,
-  findSection,
+  estimateTokens,
+  findById,
+  findIdInBody,
+  findSections,
   scanStructure,
 } from './lib/engine.js'
 
@@ -31,26 +34,49 @@ const DIGEST_SCHEMA = {
   additionalProperties: false,
   properties: {
     path: { type: 'string', description: 'File inside the workspace: relative to it, or absolute under it.' },
+    mode: {
+      type: 'string',
+      enum: ['headings-only'],
+      description: 'Set to "headings-only" to return just the index: every heading with its line number and business ID, no body text. This is the cheapest way to see what a file contains before reading any of it. Omit mode to read content.',
+    },
+    id: {
+      type: 'string',
+      description: 'Business identifier defined in a heading, e.g. "L-02" or "T-07". Returns that entry from its heading to the next heading of the same or higher level. Matched on word boundaries, so "L-02" never matches "L-020". A heading match wins over a body mention; when only body mentions exist, the owning section is returned and labelled as a reference. Provide one of id, section, or lines.',
+    },
     section: {
       type: 'string',
-      description: 'Heading title, matched exactly first then as a substring. Takes the section\'s whole line range as the request; the output narrows to whatever the budget allows. Provide either section or lines.',
+      description: 'Heading title, matched exactly first then as a substring. When several headings share the name, all are candidates and section_index picks one. Provide one of id, section, or lines.',
+    },
+    section_index: {
+      type: 'integer',
+      description: 'Which match to use when id or section matches more than one heading (0-based, default 0). Ignored when there is only one match.',
     },
     lines: {
       type: 'string',
-      description: 'Line range as "START-END", 1-based and inclusive, e.g. "2100-2600". Provide either section or lines.',
+      description: 'Line range as "START-END", 1-based and inclusive, e.g. "2100-2600". Provide one of id, section, or lines.',
     },
     budget: {
       type: 'integer',
-      description: 'Token ceiling for the returned text (200–20000). Default 3000. The tool stops before exceeding it and reports how many lines remain.',
+      description: 'Token ceiling for the returned text (200-20000). Default 3000. The tool stops before exceeding it and reports how many lines remain.',
+    },
+    depth: {
+      type: 'integer',
+      description: 'With mode="headings-only", the deepest heading level to list (1-6, default 6).',
+    },
+    max_items: {
+      type: 'integer',
+      description: 'With mode="headings-only", the maximum entries to list (1-1000, default 500). The remainder is reported, never silently dropped.',
     },
   },
   required: ['path'],
 }
 
 const DIGEST_DESCRIPTION =
-  'Read one section or line range of a file within a token budget, and say exactly what was left out. '
-  + 'Returns the requested range reduced to what fits, the actual line range covered, the estimated token cost, and the exact lines= value that continues from there. '
-  + 'Use it after outline has told you where a section is. Cut points prefer blank lines so the text does not stop mid-sentence. '
+  'Read a file within a token budget and say exactly what was left out, or list its index without any body text. '
+  + 'Three ways in: mode="headings-only" returns every heading with its line number and business ID (the cheapest first look at a long document); id="L-02" returns the entry that ID defines; section/lines read a range. '
+  + 'A reading call returns the requested range reduced to what fits, the actual line range covered, the estimated token cost, the version fingerprint, and the exact lines= value that continues from there. '
+  + 'When several headings share a name, section_index selects one; prefer id when the document numbers its entries. '
+  + 'Cut points prefer blank lines so the text does not stop mid-sentence. '
   + 'Prefer the built-in read when you want a small file whole or an exact unbudgeted range.'
 
 /**
@@ -93,22 +119,81 @@ async function executeDigest(ctx, args, exec) {
   const budget = clampInt(raw.budget, 3000, 200, 20000)
   const { decoder } = await detectEncoding(absolute)
 
+  const mode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : ''
+  if (mode !== '' && mode !== 'headings-only' && mode !== 'headings') {
+    throw new OutlineError(
+      'BAD_MODE',
+      `unknown mode "${raw.mode}"; the only supported value is "headings-only". Omit mode to read a range.`,
+    )
+  }
+
+  // Index layer: headings only, no body. This is the cheapest possible look.
+  if (mode === 'headings-only' || mode === 'headings') {
+    const scan = await scanStructure(absolute)
+    const text = renderIndex(scan, {
+      depth: clampInt(raw.depth, 6, 1, 6),
+      maxItems: clampInt(raw.max_items, 500, 1, 1000),
+    })
+    return {
+      path: absolute,
+      mode: 'headings-only',
+      headingTotal: scan.headings.length,
+      rev: scan.rev,
+      bytes: scan.bytes,
+      totalLines: scan.lines,
+      tokens: estimateTokens(text),
+      text,
+    }
+  }
+
   let from
   let to
   let sectionTitle
-  if (typeof raw.section === 'string' && raw.section.trim() !== '') {
+  let matchedId
+
+  if (typeof raw.id === 'string' && raw.id.trim() !== '') {
+    const wanted = raw.id.trim()
+    const scan = await scanStructure(absolute)
+    const hits = findById(scan.headings, wanted)
+    if (hits.length > 0) {
+      const index = clampInt(raw.section_index, 0, 0, hits.length - 1)
+      const hit = hits[index]
+      from = hit.heading.line
+      to = hit.heading.endLine
+      sectionTitle = hit.heading.title
+      matchedId = wanted
+    } else {
+      // No heading names this ID, so report the first body reference instead of
+      // pretending the entry does not exist.
+      const line = await findIdInBody(absolute, decoder, wanted, [])
+      if (line === null) {
+        throw new OutlineError(
+          'ID_NOT_FOUND',
+          `"${wanted}" does not appear in this file. Run digest(path, mode="headings-only") to see the available entries.`,
+        )
+      }
+      const scanForLine = scan.headings.filter((h) => h.line <= line)
+      const owner = scanForLine[scanForLine.length - 1]
+      from = owner ? owner.line : line
+      to = owner ? owner.endLine : line
+      matchedId = wanted
+      sectionTitle = owner ? `${owner.title} (body reference to ${wanted})` : `body reference to ${wanted}`
+    }
+  } else if (typeof raw.section === 'string' && raw.section.trim() !== '') {
     const wanted = raw.section.trim()
     const scan = await scanStructure(absolute)
-    const found = findSection(scan.headings, wanted)
-    if (!found) {
+    const hits = findSections(scan.headings, wanted)
+    if (hits.length === 0) {
       throw new OutlineError(
         'SECTION_NOT_FOUND',
-        `no heading matches "${wanted}". Run outline(path) to list the available sections.`,
+        `no heading matches "${wanted}". Run digest(path, mode="headings-only") to list the available sections.`,
       )
     }
+    const index = clampInt(raw.section_index, 0, 0, hits.length - 1)
+    const found = hits[index]
     from = found.line
     to = found.endLine
-    sectionTitle = found.title
+    sectionTitle = hits.length > 1 ? `${found.title} (${index + 1}/${hits.length})` : found.title
   } else {
     const range = parseLines(raw.lines)
     from = range.from
@@ -116,11 +201,17 @@ async function executeDigest(ctx, args, exec) {
   }
 
   const result = await digestRange(absolute, decoder, from, to, budget)
+  const scanForRev = await scanStructure(absolute)
+  result.rev = scanForRev.rev
+  result.bytes = scanForRev.bytes
   const text = renderDigest(result, absolute)
 
   return {
     path: absolute,
+    mode: 'read',
     ...(sectionTitle ? { section: sectionTitle } : {}),
+    ...(matchedId ? { id: matchedId } : {}),
+    rev: scanForRev.rev,
     requestedFrom: from,
     requestedTo: result.to,
     startLine: result.startLine,
@@ -185,6 +276,7 @@ async function executeCard(ctx, args, exec) {
     bytes: card.bytes,
     lines: card.lines,
     encoding: card.encoding,
+    rev: card.rev,
     sizeTier: classify(card.bytes).tier,
     headingTotal: card.headings.length,
     hasStructure: card.headings.length > 0,
@@ -280,6 +372,7 @@ async function executeOutline(ctx, args, exec) {
     bytes: scan.bytes,
     lines: scan.lines,
     encoding: scan.encoding,
+    rev: scan.rev,
     mode: isKeywordMode ? 'keyword' : 'structure',
     ...(isKeywordMode ? { keyword, keywordHits: scan.keywordHits } : {}),
     depth,
@@ -317,6 +410,7 @@ const TOOL_DEFINITION = {
         bytes: { type: 'integer', description: 'File size in bytes.' },
         lines: { type: 'integer', description: 'Total line count.' },
         encoding: { type: 'string', description: 'Detected text encoding.' },
+        rev: { type: 'string', description: 'Version fingerprint: <ISO time>-<lines>-<bytes>.' },
         mode: { type: 'string', enum: ['structure', 'keyword'], description: 'Which report was produced.' },
         keyword: { type: 'string', description: 'Keyword used, in keyword mode.' },
         keywordHits: { type: 'integer', description: 'Matching lines outside code fences, in keyword mode.' },
@@ -350,6 +444,7 @@ function registerCard(ctx) {
           bytes: { type: 'integer', description: 'File size in bytes.' },
           lines: { type: 'integer', description: 'Total line count.' },
           encoding: { type: 'string', description: 'Detected text encoding.' },
+          rev: { type: 'string', description: 'Version fingerprint: <ISO time>-<lines>-<bytes>.' },
           sizeTier: { type: 'string', description: 'Size classification, e.g. "huge (>10 MB)".' },
           headingTotal: { type: 'integer', description: 'Markdown headings found.' },
           hasStructure: { type: 'boolean', description: 'Whether the file has any Markdown headings.' },
@@ -383,7 +478,13 @@ function registerDigest(ctx) {
         additionalProperties: false,
         properties: {
           path: { type: 'string', description: 'Absolute path that was read.' },
-          section: { type: 'string', description: 'Matched heading title, when section was used.' },
+          mode: { type: 'string', enum: ['headings-only', 'read'], description: 'Which report was produced.' },
+          section: { type: 'string', description: 'Matched heading title, when section or id was used.' },
+          id: { type: 'string', description: 'Business identifier that was resolved, when id was used.' },
+          rev: { type: 'string', description: 'Version fingerprint: <ISO time>-<lines>-<bytes>.' },
+          bytes: { type: 'integer', description: 'File size in bytes.' },
+          headingTotal: { type: 'integer', description: 'Headings found, in index mode.' },
+          depth: { type: 'integer', description: 'Depth used, in index mode.' },
           requestedFrom: { type: 'integer', description: 'First line requested.' },
           requestedTo: { type: 'integer', description: 'Last line requested, clamped to the file.' },
           startLine: { type: 'integer', description: 'First line actually returned.' },
@@ -396,7 +497,7 @@ function registerDigest(ctx) {
           truncated: { type: 'boolean', description: 'Whether anything was left out.' },
           text: { type: 'string', description: 'The rendered digest the model reads.' },
         },
-        required: ['path', 'startLine', 'endLine', 'returnedLines', 'tokens', 'text'],
+        required: ['path', 'text'],
       },
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
