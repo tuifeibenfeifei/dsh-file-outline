@@ -8,6 +8,7 @@
  */
 import { renderDigest, renderFileCard, renderIndex, renderKeywordOutline, renderOutline } from './lib/render.js'
 import { assertReadableFile, resolveInside } from './lib/path.js'
+import { appendNote, createPressureTracker } from './lib/pressure.js'
 import {
   OutlineError,
   classify,
@@ -106,7 +107,7 @@ function parseLines(value) {
  * @param {object} exec tool run context
  * @returns {Promise<object>} structured digest plus rendered text
  */
-async function executeDigest(ctx, args, exec) {
+async function executeDigest(ctx, args, exec, note = '') {
   const raw = args && typeof args === 'object' ? args : {}
   const workingDirectory = ctx.get('workingDirectory')
   if (!workingDirectory) {
@@ -142,7 +143,7 @@ async function executeDigest(ctx, args, exec) {
       bytes: scan.bytes,
       totalLines: scan.lines,
       tokens: estimateTokens(text),
-      text,
+      text: appendNote(text, note),
     }
   }
 
@@ -222,7 +223,7 @@ async function executeDigest(ctx, args, exec) {
     tokens: result.tokens,
     budget,
     truncated: result.remainingLines > 0 || result.tokens > budget,
-    text,
+    text: appendNote(text, note),
   }
 }
 
@@ -253,7 +254,7 @@ const CARD_DESCRIPTION =
  * @param {object} exec tool run context
  * @returns {Promise<object>} structured card plus rendered text
  */
-async function executeCard(ctx, args, exec) {
+async function executeCard(ctx, args, exec, note = '') {
   const raw = args && typeof args === 'object' ? args : {}
   const workingDirectory = ctx.get('workingDirectory')
   if (!workingDirectory) {
@@ -282,7 +283,7 @@ async function executeCard(ctx, args, exec) {
     hasStructure: card.headings.length > 0,
     degraded: card.degraded !== null,
     truncated: text.includes('… output truncated:'),
-    text,
+    text: appendNote(text, note),
   }
 }
 
@@ -343,7 +344,7 @@ function clampInt(value, fallback, min, max) {
  * @param {object} exec tool run context, carrying the calling agent and signal
  * @returns {Promise<object>} structured outline plus rendered text
  */
-async function executeOutline(ctx, args, exec) {
+async function executeOutline(ctx, args, exec, note = '') {
   const raw = args && typeof args === 'object' ? args : {}
   const workingDirectory = ctx.get('workingDirectory')
   if (!workingDirectory) {
@@ -379,7 +380,7 @@ async function executeOutline(ctx, args, exec) {
     headingTotal: scan.headings.length,
     headingCounts: countLevels(scan.headings, depth),
     truncated: text.includes('… output truncated:'),
-    text,
+    text: appendNote(text, note),
   }
 }
 
@@ -430,7 +431,7 @@ const TOOL_DEFINITION = {
  * Register the file_card tool.
  * @param {import('@deepseek-ai/cordis').Context} ctx plugin context
  */
-function registerCard(ctx) {
+function registerCard(ctx, noteFor) {
   const definition = {
     name: CARD_NAME,
     description: CARD_DESCRIPTION,
@@ -457,7 +458,7 @@ function registerCard(ctx) {
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     isConcurrencySafe: () => true,
-    execute: (args, exec) => executeCard(ctx, args, exec),
+    execute: (args, exec) => executeCard(ctx, args, exec, noteFor(exec)),
   }
   return ctx.tools.register(definition)
 }
@@ -467,7 +468,7 @@ function registerCard(ctx) {
  * @param {import('@deepseek-ai/cordis').Context} ctx plugin context
  * @returns {() => void} disposer
  */
-function registerDigest(ctx) {
+function registerDigest(ctx, noteFor) {
   return ctx.tools.register({
     name: DIGEST_NAME,
     description: DIGEST_DESCRIPTION,
@@ -502,23 +503,44 @@ function registerDigest(ctx) {
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     isConcurrencySafe: () => true,
-    execute: (args, exec) => executeDigest(ctx, args, exec),
+    execute: (args, exec) => executeDigest(ctx, args, exec, noteFor(exec)),
   })
 }
 
 /**
  * Register the outline tool.
  * @param {import('@deepseek-ai/cordis').Context} ctx plugin context
+ * @param {(exec: object) => string} noteFor pressure note lookup
+ * @returns {() => void} disposer
+ */
+function registerOutline(ctx, noteFor) {
+  return ctx.tools.register({
+    ...TOOL_DEFINITION,
+    isConcurrencySafe: () => true,
+    execute: (args, exec) => executeOutline(ctx, args, exec, noteFor(exec)),
+  })
+}
+
+/**
+ * Register every tool in this plugin.
+ * @param {import('@deepseek-ai/cordis').Context} ctx plugin context
  */
 export function apply(ctx) {
+  const tracker = createPressureTracker()
+
+  // A tool only receives an agent id, while the token meter needs the session
+  // object, so keep a map from session events and look it up per call.
   ctx.effect(() => {
-    const disposeOutline = ctx.tools.register({
-      ...TOOL_DEFINITION,
-      isConcurrencySafe: () => true,
-      execute: (args, exec) => executeOutline(ctx, args, exec),
-    })
-    const disposeCard = registerCard(ctx)
-    const disposeDigest = registerDigest(ctx)
+    const onSessionEvent = (session, event) => tracker.observe(session, event)
+    ctx.on('session/event', onSessionEvent)
+    return () => ctx.off('session/event', onSessionEvent)
+  }, 'file-outline: session tracking')
+
+  ctx.effect(() => {
+    const note = (exec) => tracker.line(ctx, exec?.agent?.id)
+    const disposeOutline = registerOutline(ctx, note)
+    const disposeCard = registerCard(ctx, note)
+    const disposeDigest = registerDigest(ctx, note)
     return () => {
       disposeOutline()
       disposeCard()
