@@ -53,8 +53,11 @@ const CONTEXT_SCHEMA = {
 }
 
 const CONTEXT_DESCRIPTION =
-  'Load what this task already decided, before you answer: one call returns the group\'s tasks.md (what to do, what is in progress, what is done) and iron.md (how earlier tasks were reasoned, what was tried and rejected, which files each one touched). '
+  'Load what this task already decided, before you answer. One call returns up to three documents for the group: '
+  + 'tasks.md (what to do, what is in progress, what is done), iron.md (how earlier tasks were reasoned, what was tried and rejected, which files each one touched), '
+  + 'and summary.md (what this group finished and why it decided that way). '
   + 'Call this at the start of a task, and whenever the user refers to earlier work, so you extend what exists instead of rebuilding it. '
+  + 'An empty tasks.md does NOT mean the group has done nothing: the record is often in summary.md. '
   + 'It reads the files verbatim and never summarises them. '
   + 'Omit group to list the available groups first.'
 
@@ -577,8 +580,10 @@ async function executeContext(ctx, args, exec, note = '') {
     ...(bundle.groups ? { groups: bundle.groups } : {}),
     hasTasks: bundle.hasTasks ?? false,
     hasIron: bundle.hasIron ?? false,
+    hasSummary: bundle.hasSummary ?? false,
     tasksTruncated: bundle.tasksTruncated ?? false,
     ironTruncated: bundle.ironTruncated ?? false,
+    summaryTruncated: bundle.summaryTruncated ?? false,
     tokens: bundle.tokens ?? 0,
     text: appendNote(bundle.text, note),
   }
@@ -606,8 +611,10 @@ function registerContext(ctx, noteFor) {
           groups: { type: 'array', items: { type: 'string' }, description: 'Available group names.' },
           hasTasks: { type: 'boolean', description: 'Whether tasks.md existed.' },
           hasIron: { type: 'boolean', description: 'Whether iron.md existed.' },
+          hasSummary: { type: 'boolean', description: 'Whether summary.md existed.' },
           tasksTruncated: { type: 'boolean', description: 'Whether tasks.md was cut for budget.' },
           ironTruncated: { type: 'boolean', description: 'Whether iron.md was cut for budget.' },
+          summaryTruncated: { type: 'boolean', description: 'Whether summary.md was cut for budget.' },
           tokens: { type: 'integer', description: 'Estimated tokens in the returned text.' },
           text: { type: 'string', description: 'The rendered bundle the model reads.' },
         },
