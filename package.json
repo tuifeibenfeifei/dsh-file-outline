@@ -1,6 +1,6 @@
 {
   "name": "dsh-file-outline",
-  "version": "0.8.0",
+  "version": "0.10.0",
   "private": true,
   "type": "module",
   "displayName": "File outline",
@@ -19,7 +19,8 @@
     "docs/LAYERED-MEMORY.md",
     "icon.svg",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "docs/MEMORY-COMPENSATION.md"
   ],
   "keywords": [
     "dsh",

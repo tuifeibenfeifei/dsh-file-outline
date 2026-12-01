@@ -9,6 +9,7 @@
 import { renderDigest, renderFileCard, renderIndex, renderKeywordOutline, renderOutline } from './lib/render.js'
 import { assertReadableFile, resolveInside } from './lib/path.js'
 import { appendNote, createPressureTracker } from './lib/pressure.js'
+import { buildContextBundle } from './lib/context-bundle.js'
 import {
   OutlineError,
   classify,
@@ -29,6 +30,33 @@ export const inject = ['tools']
 const OUTLINE_NAME = 'outline'
 const CARD_NAME = 'file_card'
 const DIGEST_NAME = 'digest'
+const CONTEXT_NAME = 'session_context'
+
+const CONTEXT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    group: {
+      type: 'string',
+      description: 'Group name under .dsh-tree. Omit it once to see the available groups.',
+    },
+    budget: {
+      type: 'integer',
+      description: 'Token ceiling for the whole bundle (500–6000). Default 6000. Each document gets half; over-budget documents keep their headings and are cut with an explicit note.',
+    },
+    include_transcripts: {
+      type: 'boolean',
+      description: 'Also mention where the pre-compaction transcript backups live. Default true.',
+    },
+  },
+  required: [],
+}
+
+const CONTEXT_DESCRIPTION =
+  'Load what this task already decided, before you answer: one call returns the group\'s tasks.md (what to do, what is in progress, what is done) and iron.md (how earlier tasks were reasoned, what was tried and rejected, which files each one touched). '
+  + 'Call this at the start of a task, and whenever the user refers to earlier work, so you extend what exists instead of rebuilding it. '
+  + 'It reads the files verbatim and never summarises them. '
+  + 'Omit group to list the available groups first.'
 
 const DIGEST_SCHEMA = {
   type: 'object',
@@ -522,6 +550,77 @@ function registerOutline(ctx, noteFor) {
 }
 
 /**
+ * Run one session_context call.
+ * @param {object} ctx plugin context
+ * @param {object} args model arguments
+ * @param {object} exec tool run context
+ * @param {string} note pressure note for this call
+ * @returns {Promise<object>} structured bundle plus rendered text
+ */
+async function executeContext(ctx, args, exec, note = '') {
+  const raw = args && typeof args === 'object' ? args : {}
+  const workingDirectory = ctx.get('workingDirectory')
+  if (!workingDirectory) {
+    throw new Error('workingDirectory service is unavailable; cannot confirm the workspace root')
+  }
+  const root = await workingDirectory.ensure(exec.agent, exec.signal)
+  const group = typeof raw.group === 'string' && raw.group.trim() !== '' ? raw.group.trim() : undefined
+  const budget = clampInt(raw.budget, 6000, 500, 6000)
+  const includeTranscripts = raw.include_transcripts !== false
+
+  const bundle = await buildContextBundle(root, { group, budget, includeTranscripts })
+
+  return {
+    ok: bundle.ok,
+    ...(bundle.group ? { group: bundle.group } : {}),
+    ...(bundle.reason ? { reason: bundle.reason } : {}),
+    ...(bundle.groups ? { groups: bundle.groups } : {}),
+    hasTasks: bundle.hasTasks ?? false,
+    hasIron: bundle.hasIron ?? false,
+    tasksTruncated: bundle.tasksTruncated ?? false,
+    ironTruncated: bundle.ironTruncated ?? false,
+    tokens: bundle.tokens ?? 0,
+    text: appendNote(bundle.text, note),
+  }
+}
+
+/**
+ * Register the session_context tool.
+ * @param {import('@deepseek-ai/cordis').Context} ctx plugin context
+ * @param {(exec: object) => string} noteFor pressure note lookup
+ * @returns {() => void} disposer
+ */
+function registerContext(ctx, noteFor) {
+  return ctx.tools.register({
+    name: CONTEXT_NAME,
+    description: CONTEXT_DESCRIPTION,
+    parameters: CONTEXT_SCHEMA,
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', description: 'Whether a bundle was produced.' },
+          group: { type: 'string', description: 'Group that was loaded.' },
+          reason: { type: 'string', description: 'Why no bundle was produced, when ok is false.' },
+          groups: { type: 'array', items: { type: 'string' }, description: 'Available group names.' },
+          hasTasks: { type: 'boolean', description: 'Whether tasks.md existed.' },
+          hasIron: { type: 'boolean', description: 'Whether iron.md existed.' },
+          tasksTruncated: { type: 'boolean', description: 'Whether tasks.md was cut for budget.' },
+          ironTruncated: { type: 'boolean', description: 'Whether iron.md was cut for budget.' },
+          tokens: { type: 'integer', description: 'Estimated tokens in the returned text.' },
+          text: { type: 'string', description: 'The rendered bundle the model reads.' },
+        },
+        required: ['ok', 'tokens', 'text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    isConcurrencySafe: () => true,
+    execute: (args, exec) => executeContext(ctx, args, exec, noteFor(exec)),
+  })
+}
+
+/**
  * Register every tool in this plugin.
  * @param {import('@deepseek-ai/cordis').Context} ctx plugin context
  */
@@ -541,10 +640,12 @@ export function apply(ctx) {
     const disposeOutline = registerOutline(ctx, note)
     const disposeCard = registerCard(ctx, note)
     const disposeDigest = registerDigest(ctx, note)
+    const disposeContext = registerContext(ctx, note)
     return () => {
       disposeOutline()
       disposeCard()
       disposeDigest()
+      disposeContext()
     }
   }, 'file-outline tools')
 }
